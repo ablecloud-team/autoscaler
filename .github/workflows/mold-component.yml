@@ -31,6 +31,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:
           go-version: ${{ matrix.minor == '1.38' && '1.27.0' || '1.26.8' }}
@@ -41,6 +42,32 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: mold/build-minor.sh "$MINOR" "$RUNNER_TEMP/component"
+      - name: Export the Kubernetes 1.38 candidate for offline ISO tests
+        if: matrix.minor == '1.38' && github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/component"
+          mkdir -p cluster-autoscaler/bin
+          cp "$out/cluster-autoscaler" cluster-autoscaler/bin/
+          revision=$(git rev-parse HEAD)
+          image="ghcr.io/dhslove/autoscaler:sha-${revision}-k8s1.38"
+          docker buildx create --driver docker-container --use
+          docker buildx build -f cluster-autoscaler/Dockerfile.mold --platform linux/amd64 --provenance=false \
+            --label "org.opencontainers.image.revision=$revision" --label io.ablestack.api-signature=HMAC-SHA256 \
+            -t "$image" --output "type=oci,dest=$out/image-amd64.oci.tar" cluster-autoscaler
+          cd "$out"
+          tar -xOf image-amd64.oci.tar index.json > index.json
+          python3 - <<'PY'
+          import json, pathlib
+          descriptor, = json.loads(pathlib.Path('index.json').read_text())['manifests']
+          image = 'ghcr.io/dhslove/autoscaler@' + descriptor['digest']
+          p = pathlib.Path('provenance.json')
+          metadata = json.loads(p.read_text())
+          metadata['image'] = image
+          p.write_text(json.dumps(metadata, indent=2) + '\n')
+          pathlib.Path('image-digest.txt').write_text(image + '\n')
+          PY
+          sha256sum image-amd64.oci.tar image-digest.txt provenance.json go-modules.txt > SHA256SUMS
       - name: Publish immutable Origin candidate
         if: github.event_name != 'pull_request' && github.repository_owner == 'dhslove'
         env:
