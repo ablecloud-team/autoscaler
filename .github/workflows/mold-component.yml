@@ -51,9 +51,13 @@ jobs:
           cp "$out/cluster-autoscaler" cluster-autoscaler/bin/
           revision=$(git rev-parse HEAD)
           image="ghcr.io/dhslove/autoscaler:sha-${revision}-k8s1.38"
+          service=cluster-autoscaler/cloudprovider/cloudstack/service
+          client=$(sha256sum "$service/client.go" | cut -d' ' -f1)
+          identity=$(sha256sum "$service/mold_worker_identity.go" | cut -d' ' -f1)
           docker buildx create --driver docker-container --use
           docker buildx build -f cluster-autoscaler/Dockerfile.mold --platform linux/amd64 --provenance=false \
             --label "org.opencontainers.image.revision=$revision" --label io.ablestack.api-signature=HMAC-SHA256 \
+            --label "io.ablestack.mold-client-sha256=$client" --label "io.ablestack.mold-worker-identity-sha256=$identity" \
             -t "$image" --output "type=oci,dest=$out/image-amd64.oci.tar" cluster-autoscaler
           cd "$out"
           tar -xOf image-amd64.oci.tar index.json > index.json
