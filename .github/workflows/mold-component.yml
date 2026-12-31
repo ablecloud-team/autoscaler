@@ -5,6 +5,12 @@ on:
     branches: [codex/kubernetes-iso-1228]
   pull_request:
   workflow_dispatch:
+    inputs:
+      minor:
+        description: Build only this Kubernetes minor
+        type: choice
+        options: ['all', '1.34', '1.35', '1.36', '1.37', '1.38']
+        default: all
 permissions:
   contents: read
 concurrency:
@@ -20,14 +26,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        minor: ['1.34', '1.35', '1.36', '1.37']
+        minor: ${{ fromJSON(inputs.minor && inputs.minor != 'all' && format('["{0}"]', inputs.minor) || '["1.34","1.35","1.36","1.37","1.38"]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:
-          go-version: '1.26.8'
+          go-version: ${{ matrix.minor == '1.38' && '1.27.0' || '1.26.8' }}
           cache: false
       - name: Build tested minor with shared Mold SHA256 patch
         env:
@@ -35,6 +42,36 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: mold/build-minor.sh "$MINOR" "$RUNNER_TEMP/component"
+      - name: Export the Kubernetes 1.38 candidate for offline ISO tests
+        if: matrix.minor == '1.38' && github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/component"
+          mkdir -p cluster-autoscaler/bin
+          cp "$out/cluster-autoscaler" cluster-autoscaler/bin/
+          revision=$(git rev-parse HEAD)
+          image="ghcr.io/dhslove/autoscaler:sha-${revision}-k8s1.38"
+          service=cluster-autoscaler/cloudprovider/cloudstack/service
+          client=$(sha256sum "$service/client.go" | cut -d' ' -f1)
+          identity=$(sha256sum "$service/mold_worker_identity.go" | cut -d' ' -f1)
+          docker buildx create --driver docker-container --use
+          docker buildx build -f cluster-autoscaler/Dockerfile.mold --platform linux/amd64 --provenance=false \
+            --label "org.opencontainers.image.revision=$revision" --label io.ablestack.api-signature=HMAC-SHA256 \
+            --label "io.ablestack.mold-client-sha256=$client" --label "io.ablestack.mold-worker-identity-sha256=$identity" \
+            -t "$image" --output "type=oci,dest=$out/image-amd64.oci.tar" cluster-autoscaler
+          cd "$out"
+          tar -xOf image-amd64.oci.tar index.json > index.json
+          python3 - <<'PY'
+          import json, pathlib
+          descriptor, = json.loads(pathlib.Path('index.json').read_text())['manifests']
+          image = 'ghcr.io/dhslove/autoscaler@' + descriptor['digest']
+          p = pathlib.Path('provenance.json')
+          metadata = json.loads(p.read_text())
+          metadata['image'] = image
+          p.write_text(json.dumps(metadata, indent=2) + '\n')
+          pathlib.Path('image-digest.txt').write_text(image + '\n')
+          PY
+          sha256sum image-amd64.oci.tar image-digest.txt provenance.json go-modules.txt > SHA256SUMS
       - name: Publish immutable Origin candidate
         if: github.event_name != 'pull_request' && github.repository_owner == 'dhslove'
         env:
@@ -64,7 +101,7 @@ jobs:
           cd "$RUNNER_TEMP/component"
           sha256sum image-amd64.tar > SHA256SUMS
           TAG="mold-test-${SOURCE_SHA:0:12}-k8s${MINOR}"
-          gh release create "$TAG" image-amd64.tar image-digest.txt provenance.json go-modules.txt SHA256SUMS --repo "$REPOSITORY" --target "$SOURCE_SHA" --prerelease --latest=false --title "$TAG" --notes "Kubernetes $MINOR용 내부 SHA256 검증 후보. 1.37은 안정 AutoScaler 릴리즈 이전의 개발 기준입니다. provenance를 확인하십시오."
+          gh release create "$TAG" image-amd64.tar image-digest.txt provenance.json go-modules.txt SHA256SUMS --repo "$REPOSITORY" --target "$SOURCE_SHA" --prerelease --latest=false --title "$TAG" --notes "Kubernetes $MINOR용 내부 SHA256 검증 후보. 1.37과 1.38은 개발 소스 기반 후보입니다. provenance를 확인하십시오."
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: mold-autoscaler-${{ matrix.minor }}-amd64
